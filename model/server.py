@@ -11,17 +11,23 @@ Uses only the Python standard library (no Flask etc. needed).
 """
 
 import argparse
+import datetime
 import json
+import re
 import threading
 import webbrowser
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from model import feedback_store
 from model.chat import respond
+from model.plain_english import expand
 
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT_DIR / "web"
+SLANG_PATH = ROOT_DIR / "data" / "slang.json"
 
 MAX_MESSAGE_CHARS = 500
 MAX_HISTORY_PAIRS = 3
@@ -29,9 +35,39 @@ MAX_BODY_BYTES = 20_000
 
 FALLBACK_REPLY = "Hmm, my brain lagged for a sec. Say that again?"
 
+# Ids from the page: chats get a random id from the browser, replies get one
+# from the server. Anything else is rejected before it touches the logs.
+CHAT_ID = re.compile(r"^[a-z0-9]{6,40}$")
+TURN_ID = re.compile(r"^[0-9a-f]{32}$")
+
 # Generate one reply at a time: on a CPU, running several generations
 # in parallel only slows all of them down
 model_lock = threading.Lock()
+
+
+def load_slang():
+    try:
+        terms = json.loads(SLANG_PATH.read_text(encoding="utf-8"))
+        return [t for t in terms if t.get("term") and t.get("meaning")]
+    except (OSError, ValueError):
+        return []
+
+
+SLANG = load_slang()
+
+
+def slang_of_the_day():
+    """Same term for everyone all day, a new one tomorrow."""
+    if not SLANG:
+        return None
+    term = SLANG[datetime.date.today().toordinal() * 7919 % len(SLANG)]
+    # Spell out other abbreviations, but keep the term being taught
+    keep = [term["term"], *term.get("aliases", [])]
+    return {
+        "term": term["term"],
+        "meaning": expand(term["meaning"], keep=keep),
+        "example": expand(term.get("example", ""), keep=keep),
+    }
 
 
 class ChatHandler(SimpleHTTPRequestHandler):
@@ -48,9 +84,25 @@ class ChatHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
 
+    def do_GET(self):
+
+        if self.path == "/api/slang-of-the-day":
+            self.send_json({"slang": slang_of_the_day()})
+            return
+
+        super().do_GET()
+
     def do_POST(self):
 
-        if self.path != "/api/chat":
+        routes = {
+            "/api/chat": self.handle_chat,
+            "/api/feedback": self.handle_feedback,
+            "/api/forget": self.handle_forget,
+        }
+
+        handler = routes.get(self.path)
+
+        if handler is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
@@ -62,25 +114,80 @@ class ChatHandler(SimpleHTTPRequestHandler):
 
             body = json.loads(self.rfile.read(length))
 
-            message = str(body.get("message", "")).strip()[:MAX_MESSAGE_CHARS]
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
 
-            history = [
-                (str(user)[:MAX_MESSAGE_CHARS], str(bot)[:MAX_MESSAGE_CHARS])
-                for user, bot in list(body.get("history", []))[-MAX_HISTORY_PAIRS:]
-            ]
+            handler(body)
 
-        except (ValueError, TypeError, AttributeError):
+        except (ValueError, TypeError, AttributeError, KeyError):
             self.send_json({"error": "Invalid request"}, HTTPStatus.BAD_REQUEST)
-            return
+
+    def handle_chat(self, body):
+
+        message = str(body.get("message", "")).strip()[:MAX_MESSAGE_CHARS]
+
+        history = [
+            (str(user)[:MAX_MESSAGE_CHARS], str(bot)[:MAX_MESSAGE_CHARS])
+            for user, bot in list(body.get("history", []))[-MAX_HISTORY_PAIRS:]
+        ]
+
+        # English coach on unless the page turns it off
+        coach = body.get("coach", True) is not False
+
+        # Only save the chat if the user opted in on the page
+        chat_id = str(body.get("chat", ""))
+        share = body.get("share") is True and bool(CHAT_ID.match(chat_id))
+        retry_of = body.get("retry_of")
+        if retry_of is not None and not TURN_ID.match(str(retry_of)):
+            retry_of = None
 
         if not message:
             self.send_json({"error": "Message is empty"}, HTTPStatus.BAD_REQUEST)
             return
 
         with model_lock:
-            answer = respond(message, history)
+            result = respond(message, history, coach=coach)
 
-        self.send_json({"reply": answer or FALLBACK_REPLY})
+        reply = result["reply"] or FALLBACK_REPLY
+        turn_id = feedback_store.new_turn_id()
+
+        # Crisis messages are never saved, even when sharing is on
+        if share and not result["safety"]:
+            feedback_store.log_turn(
+                turn_id, chat_id, message, result["understood"],
+                reply, history, retry_of=retry_of,
+            )
+
+        self.send_json({
+            "id": turn_id,
+            "reply": reply,
+            "fix": result["fix"],
+        })
+
+    def handle_feedback(self, body):
+
+        turn_id = str(body.get("id", ""))
+        chat_id = str(body.get("chat", ""))
+        kind = body.get("kind")
+
+        if not TURN_ID.match(turn_id) or not CHAT_ID.match(chat_id):
+            raise ValueError("bad id")
+
+        if kind not in feedback_store.EVENT_KINDS:
+            raise ValueError("bad kind")
+
+        feedback_store.log_event(turn_id, chat_id, kind, on=body.get("on", True) is not False)
+        self.send_json({"ok": True})
+
+    def handle_forget(self, body):
+
+        chat_id = str(body.get("chat", ""))
+
+        if not CHAT_ID.match(chat_id):
+            raise ValueError("bad id")
+
+        removed = feedback_store.forget_chat(chat_id)
+        self.send_json({"ok": True, "removed": removed})
 
     def send_json(self, data, status=HTTPStatus.OK):
 

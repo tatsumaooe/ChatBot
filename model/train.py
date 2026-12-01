@@ -1,4 +1,5 @@
 
+import sys
 import time
 
 import torch
@@ -122,7 +123,7 @@ checkpoint_dir.mkdir(exist_ok=True)
 checkpoint_path = checkpoint_dir / "mygpt.pt"
 
 
-def save_checkpoint():
+def save_checkpoint(iteration):
 
     torch.save(
         {
@@ -137,6 +138,9 @@ def save_checkpoint():
             "merges": tokenizer.merges,
             "stoi": tokenizer.stoi,
             "itos": tokenizer.itos,
+            # For --resume
+            "iteration": iteration,
+            "scheduler_state_dict": scheduler.state_dict(),
         },
         checkpoint_path
     )
@@ -146,11 +150,42 @@ def save_checkpoint():
 # Training loop
 # -------------------------
 
+# -------------------------
+# Resume an interrupted run:  python -m model.train --resume
+# -------------------------
+
+start_iteration = 0
+
+if "--resume" in sys.argv and checkpoint_path.exists():
+
+    saved = torch.load(checkpoint_path, map_location=device, weights_only=True)
+
+    same_setup = (
+        saved.get("iteration") is not None
+        and saved.get("stoi") == tokenizer.stoi
+        and saved.get("embedding_dim") == EMBEDDING_DIM
+        and saved.get("num_layers") == NUM_LAYERS
+    )
+
+    if not same_setup:
+        sys.exit(
+            "Can't resume: the checkpoint was made with different data or "
+            "settings. Run without --resume to start fresh."
+        )
+
+    model.load_state_dict(saved["model_state_dict"])
+    optimizer.load_state_dict(saved["optimizer_state_dict"])
+    scheduler.load_state_dict(saved["scheduler_state_dict"])
+    start_iteration = saved["iteration"]
+
+    print(f"Resuming from step {start_iteration}")
+
+
 print("\nStarting training...\n")
 
 start_time = time.time()
 
-for iteration in range(MAX_ITERS):
+for iteration in range(start_iteration, MAX_ITERS):
 
     if iteration % EVAL_INTERVAL == 0:
 
@@ -166,8 +201,8 @@ for iteration in range(MAX_ITERS):
         )
 
         # Save progress so an interrupted run isn't lost
-        if iteration > 0:
-            save_checkpoint()
+        if iteration > start_iteration:
+            save_checkpoint(iteration)
 
     # Get training batch
     x, y = get_batch(
@@ -206,7 +241,7 @@ print(
     f"Val Loss: {losses['val']:.4f}"
 )
 
-save_checkpoint()
+save_checkpoint(MAX_ITERS)
 
 print("\nTraining completed!")
 print("Model saved to:", checkpoint_path)

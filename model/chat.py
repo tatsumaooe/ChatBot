@@ -1,10 +1,13 @@
 
+import re
 import sys
 
 import torch
 
 from model.generate import model, tokenizer, device, checkpoint
 from model.safety import safety_reply
+from model.grammar import check as check_grammar, coach_line
+from model.plain_english import expand
 
 
 
@@ -18,6 +21,11 @@ TOP_K = 10
 
 # Previous exchanges kept as context for the next reply
 HISTORY_TURNS = 3
+
+# Emoji and pictographs (older training data had a few; replies stay text-only)
+EMOJI = re.compile(
+    "[🀀-🫿☀-➿⬀-⯿️‍]"
+)
 
 
 # -------------------------
@@ -70,17 +78,26 @@ def reply(prompt):
 
         idx = torch.cat((idx, next_token), dim=1)
 
-    return "".join(reply_tokens).strip()
+    text = EMOJI.sub("", "".join(reply_tokens))
+
+    # Spell out "fr", "ngl", "lol" and similar (older models still use them)
+    return expand(" ".join(text.split()))
 
 
 # -------------------------
 # Respond to one message
 # -------------------------
 
-def respond(user_message, history=()):
-    """Return the bot's reply.
+def respond(user_message, history=(), coach=True):
+    """Return {"reply", "fix", "understood", "safety"}.
+
+    reply: the bot's answer.
+    fix: {"corrected", "tips"} if the coach found a mistake, else None.
+    understood: the message the model actually answered (corrected if fixed).
+    safety: True if this was a crisis/danger message with a fixed reply.
 
     history: previous (user, bot) message pairs, oldest first.
+    coach: if True, check the user's English and suggest a fix.
     Used by both the terminal chat and the web server.
     """
 
@@ -88,17 +105,28 @@ def respond(user_message, history=()):
     user_message = " ".join(user_message.split())
 
     # Serious messages get a fixed, caring reply, never a joke
+    # (and no grammar tips: that would be tone-deaf)
     answer = safety_reply(user_message)
 
     if answer is not None:
-        return answer
+        return {"reply": answer, "fix": None, "understood": user_message, "safety": True}
+
+    fix = check_grammar(user_message) if coach else None
+
+    # Reply to the corrected sentence: it matches the training data better
+    understood = fix["corrected"] if fix else user_message
 
     context = "".join(
         f"User: {user}\nBot: {bot}\n"
         for user, bot in list(history)[-HISTORY_TURNS:]
     )
 
-    return reply(f"{context}User: {user_message}\nBot:")
+    return {
+        "reply": reply(f"{context}User: {understood}\nBot:"),
+        "fix": fix,
+        "understood": understood,
+        "safety": False,
+    }
 
 
 # -------------------------
@@ -130,11 +158,14 @@ def main():
         if user_message.lower() in {"quit", "exit"}:
             break
 
-        answer = respond(user_message, history)
+        result = respond(user_message, history)
 
-        print(f"Bot: {answer}")
+        if result["fix"]:
+            print(f"     {coach_line(result['fix'])}")
 
-        history.append((user_message, answer))
+        print(f"Bot: {result['reply']}")
+
+        history.append((user_message, result["reply"]))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,7 @@
 
+import random
+import sys
+
 import torch
 from pathlib import Path
 
@@ -8,15 +11,31 @@ from model.bpe_tokenizer import BPETokenizer
 # 1. Load training text
 #    training.txt: general knowledge prose
 #    chat.txt: User/Bot conversations (built by data/build_chat_data.py)
+#    public_chat.txt: filtered public datasets (data/import_public_data.py),
+#    only with  python -m model.train --public
+#    A test run with it (30% of the text) made topic replies much worse:
+#    14 of 80 right instead of 41 of 80. See checkpoints/train.public-mix.log.
 DATA_FILES = [
     Path("data/training.txt"),
     Path("data/chat.txt"),
 ]
 
-text = "\n\n".join(
-    path.read_text(encoding="utf-8")
+if "--public" in sys.argv:
+    DATA_FILES.append(Path("data/public_chat.txt"))
+
+# Shuffle conversations from all files together, so the validation split
+# (the last 10%) is a fair sample of everything instead of one file
+pieces = [
+    piece
     for path in DATA_FILES
-)
+    if path.exists()
+    for piece in path.read_text(encoding="utf-8").split("\n\n")
+    if piece.strip()
+]
+
+random.Random(0).shuffle(pieces)
+
+text = "\n\n".join(pieces)
 
 
 # 2. Train tokenizer
